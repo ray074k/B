@@ -1,0 +1,136 @@
+name: RDP via Tailscale (Persistent Setup)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner-hostname:
+        description: 'Nama unik untuk runner RDP (opsional)'
+        required: false
+        default: 'gh-runner-'
+      tailscale-version:
+        description: 'Versi Tailscale yang akan diinstal (contoh: 1.82.0)'
+        required: false
+        default: '1.82.0'
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 0  # Hapus batas waktu (GitHub akan tetap membatasi maksimal 72 jam)
+    concurrency:
+      group: rdp-session
+      cancel-in-progress: true  # Batalkan sesi lama jika ada sesi baru yang dijalankan
+
+    steps:
+      - name: Konfigurasi Dasar RDP
+        run: |
+          # Aktifkan RDP dan sesuaikan keamanan
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force  # Kembalikan NLA untuk keamanan
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 2 -Force  # Gunakan lapisan keamanan TLS
+
+          # Hapus aturan firewall lama dan tambahkan yang baru (hanya dari Tailscale)
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10  # Rentang IP Tailscale saja
+
+          # Restart layanan RDP jika diperlukan
+          Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+
+      - name: Buat User RDP dengan Kata Sandi Aman
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Periksa jika user sudah ada, update kata sandinya saja
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          } else {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+              Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          }
+          
+          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "Pembuatan user gagal"
+              exit 1
+          }
+
+      - name: Instal Tailscale (Versi Dapat Disesuaikan)
+        run: |
+          $tsVersion = "${{ github.event.inputs.tailscale-version }}"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-$tsVersion-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          # Unduh installer dan cek keberadaannya
+          try {
+              Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath -UseBasicParsing
+              if (-not (Test-Path $installerPath)) {
+                  Write-Error "File installer Tailscale tidak ditemukan - mungkin versi tidak didukung"
+                  exit 1
+              }
+          } catch {
+              Write-Error "Gagal mengunduh Tailscale: $_"
+              exit 1
+          }
+          
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+      - name: Hubungkan ke Tailscale
+        run: |
+          $hostname = "${{ github.event.inputs.runner-hostname }}" + $env:GITHUB_RUN_ID
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=$hostname --accept-routes --accept-dns
+          
+          # Tunggu IP Tailscale diberikan
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 15) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "IP Tailscale tidak berhasil diberikan"
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verifikasi Akses RDP
+        run: |
+          Write-Host "`n=== INFO AKSES RDP ==="
+          Write-Host "Alamat: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $(echo $env:RDP_CREDS | Select-Object -Last 1)"
+          Write-Host "======================`n"
+          
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Warning "Tes koneksi TCP gagal, namun RDP mungkin masih dapat diakses via Tailscale"
+          } else {
+              Write-Host "Konektivitas TCP berhasil!"
+          }
+
+      - name: Jaga Koneksi Aktif
+        run: |
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Aktif - Batalkan workflow secara manual untuk menghentikan sesi"
+              Start-Sleep -Seconds 300
+          }
+          
